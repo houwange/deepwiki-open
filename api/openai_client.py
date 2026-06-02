@@ -26,13 +26,6 @@ from openai.types.chat.chat_completion import Choice
 openai = safe_import(OptionalPackages.OPENAI.value[0], OptionalPackages.OPENAI.value[1])
 
 from openai import OpenAI, AsyncOpenAI, Stream
-from openai import (
-    APITimeoutError,
-    InternalServerError,
-    RateLimitError,
-    UnprocessableEntityError,
-    BadRequestError,
-)
 from openai.types import (
     Completion,
     CreateEmbeddingResponse,
@@ -48,73 +41,20 @@ from adalflow.core.types import (
     CompletionUsage,
     GeneratorOutput,
 )
-from adalflow.components.model_client.utils import parse_embedding_response
+
+from api.common_utils import (
+    get_first_message_content,
+    parse_stream_response,
+    handle_streaming_response,
+    get_all_messages_content,
+    get_probabilities,
+    estimate_token_count,
+    parse_embedding_response_safe,
+    OPENAI_BACKOFF_EXCEPTIONS,
+)
 
 log = logging.getLogger(__name__)
 T = TypeVar("T")
-
-
-# completion parsing functions and you can combine them into one singple chat completion parser
-def get_first_message_content(completion: ChatCompletion) -> str:
-    r"""When we only need the content of the first message.
-    It is the default parser for chat completion."""
-    log.debug(f"raw completion: {completion}")
-    return completion.choices[0].message.content
-
-
-# def _get_chat_completion_usage(completion: ChatCompletion) -> OpenAICompletionUsage:
-#     return completion.usage
-
-
-# A simple heuristic to estimate token count for estimating number of tokens in a Streaming response
-def estimate_token_count(text: str) -> int:
-    """
-    Estimate the token count of a given text.
-
-    Args:
-        text (str): The text to estimate token count for.
-
-    Returns:
-        int: Estimated token count.
-    """
-    # Split the text into tokens using spaces as a simple heuristic
-    tokens = text.split()
-
-    # Return the number of tokens
-    return len(tokens)
-
-
-def parse_stream_response(completion: ChatCompletionChunk) -> str:
-    r"""Parse the response of the stream API."""
-    return completion.choices[0].delta.content
-
-
-def handle_streaming_response(generator: Stream[ChatCompletionChunk]):
-    r"""Handle the streaming response."""
-    for completion in generator:
-        log.debug(f"Raw chunk completion: {completion}")
-        parsed_content = parse_stream_response(completion)
-        yield parsed_content
-
-
-def get_all_messages_content(completion: ChatCompletion) -> List[str]:
-    r"""When the n > 1, get all the messages content."""
-    return [c.message.content for c in completion.choices]
-
-
-def get_probabilities(completion: ChatCompletion) -> List[List[TokenLogProb]]:
-    r"""Get the probabilities of each token in the completion."""
-    log_probs = []
-    for c in completion.choices:
-        content = c.logprobs.content
-        print(content)
-        log_probs_for_choice = []
-        for openai_token_logprob in content:
-            token = openai_token_logprob.token
-            logprob = openai_token_logprob.logprob
-            log_probs_for_choice.append(TokenLogProb(token=token, logprob=logprob))
-        log_probs.append(log_probs_for_choice)
-    return log_probs
 
 
 class OpenAIClient(ModelClient):
@@ -220,6 +160,7 @@ class OpenAIClient(ModelClient):
         completion: Union[ChatCompletion, Generator[ChatCompletionChunk, None, None]],
     ) -> "GeneratorOutput":
         """Parse the completion, and put it into the raw_response."""
+        from api.common_utils import parse_chat_completion as _parse, track_completion_usage as _track
         log.debug(f"completion: {completion}, parser: {self.chat_completion_parser}")
         try:
             data = self.chat_completion_parser(completion)
@@ -228,7 +169,7 @@ class OpenAIClient(ModelClient):
             return GeneratorOutput(data=None, error=str(e), raw_response=completion)
 
         try:
-            usage = self.track_completion_usage(completion)
+            usage = _track(completion)
             return GeneratorOutput(
                 data=None, error=None, raw_response=data, usage=usage
             )
@@ -240,19 +181,8 @@ class OpenAIClient(ModelClient):
         self,
         completion: Union[ChatCompletion, Generator[ChatCompletionChunk, None, None]],
     ) -> CompletionUsage:
-
-        try:
-            usage: CompletionUsage = CompletionUsage(
-                completion_tokens=completion.usage.completion_tokens,
-                prompt_tokens=completion.usage.prompt_tokens,
-                total_tokens=completion.usage.total_tokens,
-            )
-            return usage
-        except Exception as e:
-            log.error(f"Error tracking the completion usage: {e}")
-            return CompletionUsage(
-                completion_tokens=None, prompt_tokens=None, total_tokens=None
-            )
+        from api.common_utils import track_completion_usage
+        return track_completion_usage(completion)
 
     def parse_embedding_response(
         self, response: CreateEmbeddingResponse
@@ -261,11 +191,7 @@ class OpenAIClient(ModelClient):
 
         Should be called in ``Embedder``.
         """
-        try:
-            return parse_embedding_response(response)
-        except Exception as e:
-            log.error(f"Error parsing the embedding response: {e}")
-            return EmbedderOutput(data=[], error=str(e), raw_response=response)
+        return parse_embedding_response_safe(response)
 
     def convert_inputs_to_api_kwargs(
         self,
@@ -399,13 +325,7 @@ class OpenAIClient(ModelClient):
 
     @backoff.on_exception(
         backoff.expo,
-        (
-            APITimeoutError,
-            InternalServerError,
-            RateLimitError,
-            UnprocessableEntityError,
-            BadRequestError,
-        ),
+        OPENAI_BACKOFF_EXCEPTIONS,
         max_time=5,
     )
     def call(self, api_kwargs: Dict = {}, model_type: ModelType = ModelType.UNDEFINED):
@@ -476,13 +396,7 @@ class OpenAIClient(ModelClient):
 
     @backoff.on_exception(
         backoff.expo,
-        (
-            APITimeoutError,
-            InternalServerError,
-            RateLimitError,
-            UnprocessableEntityError,
-            BadRequestError,
-        ),
+        OPENAI_BACKOFF_EXCEPTIONS,
         max_time=5,
     )
     async def acall(

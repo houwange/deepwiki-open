@@ -39,13 +39,6 @@ from azure.identity import DefaultAzureCredential, get_bearer_token_provider
 
 # from azure.core.credentials import AccessToken
 from openai import AzureOpenAI, AsyncAzureOpenAI, Stream
-from openai import (
-    APITimeoutError,
-    InternalServerError,
-    RateLimitError,
-    UnprocessableEntityError,
-    BadRequestError,
-)
 from openai.types import (
     Completion,
     CreateEmbeddingResponse,
@@ -60,59 +53,23 @@ from adalflow.core.types import (
     CompletionUsage,
     GeneratorOutput,
 )
-from adalflow.components.model_client.utils import parse_embedding_response
+
+from api.common_utils import (
+    get_first_message_content,
+    parse_stream_response,
+    handle_streaming_response,
+    get_all_messages_content,
+    get_probabilities,
+    parse_embedding_response_safe,
+    track_completion_usage,
+    OPENAI_BACKOFF_EXCEPTIONS,
+)
 
 log = logging.getLogger(__name__)
 T = TypeVar("T")
 
 
 __all__ = ["AzureAIClient"]
-
-# TODO: this overlaps with openai client largely, might need to refactor to subclass openai client to simplify the code
-
-
-# completion parsing functions and you can combine them into one singple chat completion parser
-def get_first_message_content(completion: ChatCompletion) -> str:
-    r"""When we only need the content of the first message.
-    It is the default parser for chat completion."""
-    return completion.choices[0].message.content
-
-
-# def _get_chat_completion_usage(completion: ChatCompletion) -> OpenAICompletionUsage:
-#     return completion.usage
-
-
-def parse_stream_response(completion: ChatCompletionChunk) -> str:
-    r"""Parse the response of the stream API."""
-    return completion.choices[0].delta.content
-
-
-def handle_streaming_response(generator: Stream[ChatCompletionChunk]):
-    r"""Handle the streaming response."""
-    for completion in generator:
-        log.debug(f"Raw chunk completion: {completion}")
-        parsed_content = parse_stream_response(completion)
-        yield parsed_content
-
-
-def get_all_messages_content(completion: ChatCompletion) -> List[str]:
-    r"""When the n > 1, get all the messages content."""
-    return [c.message.content for c in completion.choices]
-
-
-def get_probabilities(completion: ChatCompletion) -> List[List[TokenLogProb]]:
-    r"""Get the probabilities of each token in the completion."""
-    log_probs = []
-    for c in completion.choices:
-        content = c.logprobs.content
-        print(content)
-        log_probs_for_choice = []
-        for openai_token_logprob in content:
-            token = openai_token_logprob.token
-            logprob = openai_token_logprob.logprob
-            log_probs_for_choice.append(TokenLogProb(token=token, logprob=logprob))
-        log_probs.append(log_probs_for_choice)
-    return log_probs
 
 
 class AzureAIClient(ModelClient):
@@ -288,18 +245,6 @@ class AzureAIClient(ModelClient):
                 "Environment variable AZURE_OPENAI_API_KEY must be set or credential must be provided"
             )
 
-    # def _parse_chat_completion(self, completion: ChatCompletion) -> "GeneratorOutput":
-    #     # TODO: raw output it is better to save the whole completion as a source of truth instead of just the message
-    #     try:
-    #         data = self.chat_completion_parser(completion)
-    #         usage = self.track_completion_usage(completion)
-    #         return GeneratorOutput(
-    #             data=data, error=None, raw_response=str(data), usage=usage
-    #         )
-    #     except Exception as e:
-    #         log.error(f"Error parsing the completion: {e}")
-    #         return GeneratorOutput(data=None, error=str(e), raw_response=completion)
-
     def parse_chat_completion(
         self,
         completion: Union[ChatCompletion, Generator[ChatCompletionChunk, None, None]],
@@ -308,7 +253,7 @@ class AzureAIClient(ModelClient):
         log.debug(f"completion: {completion}, parser: {self.chat_completion_parser}")
         try:
             data = self.chat_completion_parser(completion)
-            usage = self.track_completion_usage(completion)
+            usage = track_completion_usage(completion)
             return GeneratorOutput(
                 data=None, error=None, raw_response=data, usage=usage
             )
@@ -320,17 +265,7 @@ class AzureAIClient(ModelClient):
         self,
         completion: Union[ChatCompletion, Generator[ChatCompletionChunk, None, None]],
     ) -> CompletionUsage:
-        if isinstance(completion, ChatCompletion):
-            usage: CompletionUsage = CompletionUsage(
-                completion_tokens=completion.usage.completion_tokens,
-                prompt_tokens=completion.usage.prompt_tokens,
-                total_tokens=completion.usage.total_tokens,
-            )
-            return usage
-        else:
-            raise NotImplementedError(
-                "streaming completion usage tracking is not implemented"
-            )
+        return track_completion_usage(completion)
 
     def parse_embedding_response(
         self, response: CreateEmbeddingResponse
@@ -339,11 +274,7 @@ class AzureAIClient(ModelClient):
 
         Should be called in ``Embedder``.
         """
-        try:
-            return parse_embedding_response(response)
-        except Exception as e:
-            log.error(f"Error parsing the embedding response: {e}")
-            return EmbedderOutput(data=[], error=str(e), raw_response=response)
+        return parse_embedding_response_safe(response)
 
     def convert_inputs_to_api_kwargs(
         self,
@@ -398,13 +329,7 @@ class AzureAIClient(ModelClient):
 
     @backoff.on_exception(
         backoff.expo,
-        (
-            APITimeoutError,
-            InternalServerError,
-            RateLimitError,
-            UnprocessableEntityError,
-            BadRequestError,
-        ),
+        OPENAI_BACKOFF_EXCEPTIONS,
         max_time=5,
     )
     def call(self, api_kwargs: Dict = {}, model_type: ModelType = ModelType.UNDEFINED):
@@ -425,13 +350,7 @@ class AzureAIClient(ModelClient):
 
     @backoff.on_exception(
         backoff.expo,
-        (
-            APITimeoutError,
-            InternalServerError,
-            RateLimitError,
-            UnprocessableEntityError,
-            BadRequestError,
-        ),
+        OPENAI_BACKOFF_EXCEPTIONS,
         max_time=5,
     )
     async def acall(

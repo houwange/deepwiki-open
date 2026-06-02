@@ -1,8 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-
-// The target backend server base URL, derived from environment variable or defaulted.
-// This should match the logic in your frontend's page.tsx for consistency.
-const TARGET_SERVER_BASE_URL = process.env.SERVER_BASE_URL || 'http://localhost:8001';
+import { BACKEND_BASE_URL, corsOptions } from '../../_shared/backendProxy';
 
 // This is a fallback HTTP implementation that will be used if WebSockets are not available
 // or if there's an error with the WebSocket connection
@@ -15,7 +12,7 @@ export async function POST(req: NextRequest) {
     // This HTTP endpoint is kept for backward compatibility
     console.log('Using HTTP fallback for chat completion instead of WebSockets');
 
-    const targetUrl = `${TARGET_SERVER_BASE_URL}/chat/completions/stream`;
+    const targetUrl = `${BACKEND_BASE_URL}/chat/completions/stream`;
 
     // Make the actual request to the backend service
     const backendResponse = await fetch(targetUrl, {
@@ -99,15 +96,6 @@ export async function POST(req: NextRequest) {
   }
 }
 
-// Optional: Handle OPTIONS requests for CORS if you ever call this from a different origin
-// or use custom headers that trigger preflight requests. For same-origin, it's less critical.
 export async function OPTIONS() {
-  return new NextResponse(null, {
-    status: 204, // No Content
-    headers: {
-      'Access-Control-Allow-Origin': '*', // Be more specific in production if needed
-      'Access-Control-Allow-Methods': 'POST, OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type, Authorization', // Adjust as per client's request headers
-    },
-  });
+  return corsOptions('POST, OPTIONS');
 }
