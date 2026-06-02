@@ -1,4 +1,6 @@
 import os
+import re
+import hmac
 import logging
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
@@ -27,7 +29,7 @@ app = FastAPI(
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],  # Allows all origins
-    allow_credentials=True,
+    allow_credentials=False,
     allow_methods=["*"],  # Allows all methods
     allow_headers=["*"],  # Allows all headers
 )
@@ -162,7 +164,9 @@ async def validate_auth_code(request: AuthorizationConfig):
     """
     Check authorization code.
     """
-    return {"success": WIKI_AUTH_CODE == request.code}
+    if not WIKI_AUTH_CODE:
+        return {"success": False}
+    return {"success": hmac.compare_digest(WIKI_AUTH_CODE, request.code)}
 
 @app.get("/models/config", response_model=ModelConfig)
 async def get_model_config():
@@ -240,7 +244,8 @@ async def export_wiki(request: WikiExportRequest):
 
         # Extract repository name from URL for the filename
         repo_parts = request.repo_url.rstrip('/').split('/')
-        repo_name = repo_parts[-1] if len(repo_parts) > 0 else "wiki"
+        raw_name = repo_parts[-1] if len(repo_parts) > 0 else "wiki"
+        repo_name = re.sub(r'[^\w.\-]', '_', raw_name)
 
         # Get current timestamp for the filename
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -261,7 +266,7 @@ async def export_wiki(request: WikiExportRequest):
             content=content,
             media_type=media_type,
             headers={
-                "Content-Disposition": f"attachment; filename={filename}"
+                "Content-Disposition": f'attachment; filename="{filename}"'
             }
         )
 
@@ -272,6 +277,16 @@ async def export_wiki(request: WikiExportRequest):
         logger.error(error_msg)
         raise HTTPException(status_code=500, detail=error_msg)
 
+# Allowed base directories for local repo browsing (configurable via env)
+_LOCAL_REPO_ALLOWED_BASES = [
+    os.path.realpath(p)
+    for p in os.environ.get(
+        "DEEPWIKI_ALLOWED_LOCAL_PATHS",
+        os.path.expanduser("~")
+    ).split(os.pathsep)
+    if p
+]
+
 @app.get("/local_repo/structure")
 async def get_local_repo_structure(path: str = Query(None, description="Path to local repository")):
     """Return the file tree and README content for a local repository."""
@@ -281,24 +296,34 @@ async def get_local_repo_structure(path: str = Query(None, description="Path to 
             content={"error": "No path provided. Please provide a 'path' query parameter."}
         )
 
-    if not os.path.isdir(path):
+    real_path = os.path.realpath(path)
+    if not any(
+        real_path == base or real_path.startswith(base + os.sep)
+        for base in _LOCAL_REPO_ALLOWED_BASES
+    ):
+        return JSONResponse(
+            status_code=403,
+            content={"error": "Access denied: path is outside the allowed directories."}
+        )
+
+    if not os.path.isdir(real_path):
         return JSONResponse(
             status_code=404,
             content={"error": f"Directory not found: {path}"}
         )
 
     try:
-        logger.info(f"Processing local repository at: {path}")
+        logger.info(f"Processing local repository at: {real_path}")
         file_tree_lines = []
         readme_content = ""
 
-        for root, dirs, files in os.walk(path):
+        for root, dirs, files in os.walk(real_path):
             # Exclude hidden dirs/files and virtual envs
             dirs[:] = [d for d in dirs if not d.startswith('.') and d != '__pycache__' and d != 'node_modules' and d != '.venv']
             for file in files:
                 if file.startswith('.') or file == '__init__.py' or file == '.DS_Store':
                     continue
-                rel_dir = os.path.relpath(root, path)
+                rel_dir = os.path.relpath(root, real_path)
                 rel_file = os.path.join(rel_dir, file) if rel_dir != '.' else file
                 file_tree_lines.append(rel_file)
                 # Find README.md (case-insensitive)
@@ -405,8 +430,23 @@ app.add_websocket_route("/ws/chat", handle_websocket_chat)
 WIKI_CACHE_DIR = os.path.join(get_adalflow_default_root_path(), "wikicache")
 os.makedirs(WIKI_CACHE_DIR, exist_ok=True)
 
+_SAFE_PATH_COMPONENT = re.compile(r'^[\w.\-]+$')
+
+def _sanitize_cache_component(value: str, name: str) -> str:
+    """Validate that a cache path component contains no path separators or traversal."""
+    if not _SAFE_PATH_COMPONENT.match(value):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid characters in {name}: must be alphanumeric, dash, dot, or underscore."
+        )
+    return value
+
 def get_wiki_cache_path(owner: str, repo: str, repo_type: str, language: str) -> str:
     """Generates the file path for a given wiki cache."""
+    owner = _sanitize_cache_component(owner, "owner")
+    repo = _sanitize_cache_component(repo, "repo")
+    repo_type = _sanitize_cache_component(repo_type, "repo_type")
+    language = _sanitize_cache_component(language, "language")
     filename = f"deepwiki_cache_{repo_type}_{owner}_{repo}_{language}.json"
     return os.path.join(WIKI_CACHE_DIR, filename)
 
@@ -488,6 +528,9 @@ async def store_wiki_cache(request_data: WikiCacheRequest):
     """
     Stores generated wiki data (structure and pages) to the server-side cache.
     """
+    if WIKI_AUTH_MODE:
+        raise HTTPException(status_code=401, detail="Authentication required. Use the wiki generation flow.")
+
     # Language validation
     supported_langs = configs["lang_config"]["supported_languages"]
 
@@ -519,7 +562,7 @@ async def delete_wiki_cache(
 
     if WIKI_AUTH_MODE:
         logger.info("check the authorization code")
-        if not authorization_code or WIKI_AUTH_CODE != authorization_code:
+        if not authorization_code or not WIKI_AUTH_CODE or not hmac.compare_digest(WIKI_AUTH_CODE, authorization_code):
             raise HTTPException(status_code=401, detail="Authorization code is invalid")
 
     logger.info(f"Attempting to delete wiki cache for {owner}/{repo} ({repo_type}), lang: {language}")
@@ -548,29 +591,10 @@ async def health_check():
 
 @app.get("/")
 async def root():
-    """Root endpoint to check if the API is running and list available endpoints dynamically."""
-    # Collect routes dynamically from the FastAPI app
-    endpoints = {}
-    for route in app.routes:
-        if hasattr(route, "methods") and hasattr(route, "path"):
-            # Skip docs and static routes
-            if route.path in ["/openapi.json", "/docs", "/redoc", "/favicon.ico"]:
-                continue
-            # Group endpoints by first path segment
-            path_parts = route.path.strip("/").split("/")
-            group = path_parts[0].capitalize() if path_parts[0] else "Root"
-            method_list = list(route.methods - {"HEAD", "OPTIONS"})
-            for method in method_list:
-                endpoints.setdefault(group, []).append(f"{method} {route.path}")
-
-    # Optionally, sort endpoints for readability
-    for group in endpoints:
-        endpoints[group].sort()
-
+    """Root endpoint to check if the API is running."""
     return {
-        "message": "Welcome to Streaming API",
-        "version": "1.0.0",
-        "endpoints": endpoints
+        "message": "DeepWiki API is running.",
+        "status": "ok"
     }
 
 # --- Processed Projects Endpoint --- (New Endpoint)
