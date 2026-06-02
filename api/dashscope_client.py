@@ -25,13 +25,6 @@ from adalflow.utils.lazy_import import safe_import, OptionalPackages
 openai = safe_import(OptionalPackages.OPENAI.value[0], OptionalPackages.OPENAI.value[1])
 
 from openai import OpenAI, AsyncOpenAI, Stream
-from openai import (
-    APITimeoutError,
-    InternalServerError,
-    RateLimitError,
-    UnprocessableEntityError,
-    BadRequestError,
-)
 from openai.types import (
     Completion,
     CreateEmbeddingResponse,
@@ -58,6 +51,16 @@ import adalflow.core.functional as F
 from adalflow.components.model_client.utils import parse_embedding_response
 
 from api.logging_config import setup_logging
+from api.common_utils import (
+    get_first_message_content,
+    parse_stream_response,
+    handle_streaming_response,
+    parse_embedding_response_safe,
+    track_completion_usage as _track_completion_usage,
+    client_pickle_getstate,
+    client_pickle_setstate,
+    OPENAI_BACKOFF_EXCEPTIONS,
+)
 
 # # Disable tqdm progress bars
 # os.environ["TQDM_DISABLE"] = "1"
@@ -65,8 +68,13 @@ from api.logging_config import setup_logging
 setup_logging()
 log = logging.getLogger(__name__)
 
-def get_first_message_content(completion: ChatCompletion) -> str:
-    """When we only need the content of the first message."""
+# NOTE: get_first_message_content was previously defined here with extra
+# defensive hasattr() checks specific to DashScope.  The shared version in
+# common_utils is now the canonical implementation.  DashScope completions
+# are standard ChatCompletion objects and work with the shared helper.
+
+def _get_first_message_content_dashscope(completion: ChatCompletion) -> str:
+    """DashScope-specific variant with defensive fallbacks."""
     log.info(f"🔍 get_first_message_content called with: {type(completion)}")
     log.debug(f"raw completion: {completion}")
     
@@ -88,17 +96,7 @@ def get_first_message_content(completion: ChatCompletion) -> str:
         return str(completion)
 
 
-def parse_stream_response(completion: ChatCompletionChunk) -> str:
-    """Parse the response of the stream API."""
-    return completion.choices[0].delta.content
-
-
-def handle_streaming_response(generator: Stream[ChatCompletionChunk]):
-    """Handle the streaming response."""
-    for completion in generator:
-        log.debug(f"Raw chunk completion: {completion}")
-        parsed_content = parse_stream_response(completion)
-        yield parsed_content
+# parse_stream_response and handle_streaming_response are now imported from api.common_utils
 
 
 class DashscopeClient(ModelClient):
@@ -273,34 +271,13 @@ class DashscopeClient(ModelClient):
         completion: Union[ChatCompletion, Generator[ChatCompletionChunk, None, None]],
     ) -> CompletionUsage:
         """Track the completion usage."""
-        if isinstance(completion, ChatCompletion):
-            return CompletionUsage(
-                completion_tokens=completion.usage.completion_tokens,
-                prompt_tokens=completion.usage.prompt_tokens,
-                total_tokens=completion.usage.total_tokens,
-            )
-        else:
-            # For streaming, we can't track usage accurately
-            return CompletionUsage(completion_tokens=0, prompt_tokens=0, total_tokens=0)
+        return _track_completion_usage(completion)
 
     def parse_embedding_response(
         self, response: CreateEmbeddingResponse
     ) -> EmbedderOutput:
         """Parse the embedding response to a EmbedderOutput."""
-        # Add detailed debugging
-        try:
-            result = parse_embedding_response(response)
-            if result.data:
-                log.info(f"🔍 Number of embeddings: {len(result.data)}")
-                if len(result.data) > 0:
-                    log.info(f"🔍 First embedding length: {len(result.data[0].embedding) if hasattr(result.data[0], 'embedding') else 'N/A'}")
-            else:
-                log.warning(f"🔍 No embedding data found in result")
-            return result
-        except Exception as e:
-            log.error(f"🔍 Error parsing DashScope embedding response: {e}")
-            log.error(f"🔍 Raw response details: {repr(response)}")
-            return EmbedderOutput(data=[], error=str(e), raw_response=response)
+        return parse_embedding_response_safe(response)
 
     def convert_inputs_to_api_kwargs(
         self,
@@ -379,13 +356,7 @@ class DashscopeClient(ModelClient):
 
     @backoff.on_exception(
         backoff.expo,
-        (
-            APITimeoutError,
-            InternalServerError,
-            RateLimitError,
-            UnprocessableEntityError,
-            BadRequestError,
-        ),
+        OPENAI_BACKOFF_EXCEPTIONS,
         max_time=5,
     )
     def call(self, api_kwargs: Dict = {}, model_type: ModelType = ModelType.UNDEFINED):
@@ -486,13 +457,7 @@ class DashscopeClient(ModelClient):
 
     @backoff.on_exception(
         backoff.expo,
-        (
-            APITimeoutError,
-            InternalServerError,
-            RateLimitError,
-            UnprocessableEntityError,
-            BadRequestError,
-        ),
+        OPENAI_BACKOFF_EXCEPTIONS,
         max_time=5,
     )
     async def acall(
@@ -625,27 +590,10 @@ class DashscopeClient(ModelClient):
         }
 
     def __getstate__(self):
-        """
-        Customize serialization to exclude non-picklable client objects.
-        This method is called by pickle when saving the object's state.
-        """
-        state = self.__dict__.copy()
-        # Remove the unpicklable client instances
-        if 'sync_client' in state:
-            del state['sync_client']
-        if 'async_client' in state:
-            del state['async_client']
-        return state
+        return client_pickle_getstate(self)
 
     def __setstate__(self, state):
-        """
-        Customize deserialization to re-create the client objects.
-        This method is called by pickle when loading the object's state.
-        """
-        self.__dict__.update(state)
-        # Re-initialize the clients after unpickling
-        self.sync_client = self.init_sync_client()
-        self.async_client = None  # It will be lazily initialized when acall is used
+        client_pickle_setstate(self, state)
 
 
 class DashScopeEmbedder(DataComponent):

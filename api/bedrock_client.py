@@ -13,6 +13,7 @@ from adalflow.core.types import ModelType, GeneratorOutput, EmbedderOutput
 
 # Configure logging
 from api.logging_config import setup_logging
+from api.common_utils import client_pickle_getstate, client_pickle_setstate
 
 setup_logging()
 log = logging.getLogger(__name__)
@@ -88,27 +89,10 @@ class BedrockClient(ModelClient):
         }
 
     def __getstate__(self):
-        """
-        Customize serialization to exclude non-picklable client objects.
-        This method is called by pickle when saving the object's state.
-        """
-        state = self.__dict__.copy()
-        # Remove the unpicklable client instances
-        if 'sync_client' in state:
-            del state['sync_client']
-        if 'async_client' in state:
-            del state['async_client']
-        return state
+        return client_pickle_getstate(self)
 
     def __setstate__(self, state):
-        """
-        Customize deserialization to re-create the client objects.
-        This method is called by pickle when loading the object's state.
-        """
-        self.__dict__.update(state)
-        # Re-initialize the clients after unpickling
-        self.sync_client = self.init_sync_client()
-        self.async_client = None  # It will be lazily initialized when acall is used
+        client_pickle_setstate(self, state)
 
     def init_sync_client(self):
         """Initialize the synchronous AWS Bedrock client."""
