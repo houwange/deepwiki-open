@@ -27,8 +27,9 @@ export async function GET() {
     const modelConfig = await backendResponse.json();
     return NextResponse.json(modelConfig);
   } catch (error) {
-    console.error('Error fetching model configurations:', error);    
-    return new NextResponse(JSON.stringify({ error: error }), {
+    console.error('Error fetching model configurations:', error);
+    const message = error instanceof Error ? error.message : 'An unknown error occurred';
+    return new NextResponse(JSON.stringify({ error: message }), {
         status: 500,
         headers: { 'Content-Type': 'application/json' },
       });

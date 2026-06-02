@@ -706,11 +706,17 @@ This file contains...
                     await websocket.close()
             else:
                 # Google Generative AI (default provider)
-                response = model.generate_content(prompt, stream=True)
-                for chunk in response:
-                    if hasattr(chunk, 'text'):
-                        await websocket.send_text(chunk.text)
-                await websocket.close()
+                try:
+                    response = model.generate_content(prompt, stream=True)
+                    for chunk in response:
+                        if hasattr(chunk, 'text'):
+                            await websocket.send_text(chunk.text)
+                    await websocket.close()
+                except Exception as e_google:
+                    logger.error(f"Error with Google AI API: {str(e_google)}")
+                    error_msg = f"\nError with Google AI API: {str(e_google)}\n\nPlease check that you have set the GOOGLE_API_KEY environment variable with a valid API key."
+                    await websocket.send_text(error_msg)
+                    await websocket.close()
 
         except Exception as e_outer:
             logger.error(f"Error in streaming response: {str(e_outer)}")
@@ -896,8 +902,12 @@ This file contains...
                 except Exception as e2:
                     logger.error(f"Error in fallback streaming response: {str(e2)}")
                     await websocket.send_text(f"\nI apologize, but your request is too large for me to process. Please try a shorter query or break it into smaller parts.")
-                    # Close the WebSocket connection after sending the error message
-                    await websocket.close()
+                finally:
+                    # Always close the WebSocket after a fallback attempt
+                    try:
+                        await websocket.close()
+                    except Exception:
+                        pass
             else:
                 # For other errors, return the error message
                 await websocket.send_text(f"\nError: {error_message}")

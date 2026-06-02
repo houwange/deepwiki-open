@@ -116,6 +116,9 @@ def load_json_config(filename):
             config = json.load(f)
             config = replace_env_placeholders(config)
             return config
+    except json.JSONDecodeError as e:
+        logger.error(f"Invalid JSON in configuration file {filename}: {str(e)}")
+        raise
     except Exception as e:
         logger.error(f"Error loading configuration file {filename}: {str(e)}")
         return {}
