@@ -551,10 +551,14 @@ async def chat_completions_stream(request: ChatCompletionRequest):
                         )
                 else:
                     # Google Generative AI (default provider)
-                    response = model.generate_content(prompt, stream=True)
-                    for chunk in response:
-                        if hasattr(chunk, "text"):
-                            yield chunk.text
+                    try:
+                        response = model.generate_content(prompt, stream=True)
+                        for chunk in response:
+                            if hasattr(chunk, "text"):
+                                yield chunk.text
+                    except Exception as e_google:
+                        logger.error(f"Error with Google AI API: {str(e_google)}")
+                        yield f"\nError with Google AI API: {str(e_google)}\n\nPlease check that you have set the GOOGLE_API_KEY environment variable with a valid API key."
 
             except Exception as e_outer:
                 logger.error(f"Error in streaming response: {str(e_outer)}")

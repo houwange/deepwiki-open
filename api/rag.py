@@ -2,7 +2,7 @@ import logging
 import weakref
 import re
 from dataclasses import dataclass
-from typing import Any, List, Tuple, Dict
+from typing import Any, List, Dict
 from uuid import uuid4
 
 import adalflow as adal
@@ -413,7 +413,7 @@ IMPORTANT FORMATTING RULES:
                 logger.error(f"Sample embedding sizes: {', '.join(sizes)}")
             raise
 
-    def call(self, query: str, language: str = "en") -> Tuple[List]:
+    def call(self, query: str, language: str = "en") -> List:
         """
         Process a query using RAG.
 
@@ -421,25 +421,14 @@ IMPORTANT FORMATTING RULES:
             query: The user's query
 
         Returns:
-            Tuple of (RAGAnswer, retrieved_documents)
+            List of retrieved documents
         """
-        try:
-            retrieved_documents = self.retriever(query)
+        retrieved_documents = self.retriever(query)
 
-            # Fill in the documents
-            retrieved_documents[0].documents = [
-                self.transformed_docs[doc_index]
-                for doc_index in retrieved_documents[0].doc_indices
-            ]
+        # Fill in the documents
+        retrieved_documents[0].documents = [
+            self.transformed_docs[doc_index]
+            for doc_index in retrieved_documents[0].doc_indices
+        ]
 
-            return retrieved_documents
-
-        except Exception as e:
-            logger.error(f"Error in RAG call: {str(e)}")
-
-            # Create error response
-            error_response = RAGAnswer(
-                rationale="Error occurred while processing the query.",
-                answer=f"I apologize, but I encountered an error while processing your question. Please try again or rephrase your question."
-            )
-            return error_response, []
+        return retrieved_documents
